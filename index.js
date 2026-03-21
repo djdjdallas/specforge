@@ -17,6 +17,16 @@ app.use((req, res, next) => {
 
 // Health check
 app.get('/health', (req, res) => {
+  const required = ['GITLAB_TOKEN', 'WEBHOOK_SECRET', 'ANTHROPIC_API_KEY'];
+  const missing = required.filter(k => !process.env[k]);
+
+  if (missing.length > 0) {
+    return res.status(500).json({
+      status: 'misconfigured',
+      missing,
+    });
+  }
+
   res.json({ status: 'ok', agent: 'specforge' });
 });
 

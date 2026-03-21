@@ -1,6 +1,9 @@
-const { fetchIssue, fetchRepoTree, fetchFileContent, createBranch, commitFile, createMR, postIssueComment } = require('./gitlab');
+const { fetchIssue, fetchRepoTree, fetchFileContent, createBranch, commitFile, createMR, postIssueComment, getDefaultBranch } = require('./gitlab');
 const { planTestGeneration, generateTests } = require('./claude');
 const { extractKeywords, scoreFileRelevance, guessTestOutputPath } = require('./utils');
+
+// Tracks in-flight jobs to prevent duplicate processing
+const inFlight = new Set();
 
 function webhookHandler(req, res) {
   const token = req.headers['x-gitlab-token'];
@@ -31,6 +34,13 @@ function webhookHandler(req, res) {
   }
 
   const issue = body.object_attributes;
+
+  // Guard: object_attributes must exist and have an iid
+  if (!issue || !issue.iid) {
+    console.warn('Issue event missing object_attributes.iid — skipping');
+    return;
+  }
+
   const projectId = body.project.id;
 
   orchestrate(issue, projectId).catch(err => {
@@ -39,118 +49,145 @@ function webhookHandler(req, res) {
 }
 
 async function orchestrate(issue, projectId) {
-  console.log(`SpecForge triggered for issue #${issue.iid}: ${issue.title}`);
+  const jobKey = `${projectId}-${issue.iid}`;
 
-  // Fetch full issue details
-  const fullIssue = await fetchIssue(projectId, issue.iid);
+  if (inFlight.has(jobKey)) {
+    console.log(`Job ${jobKey} already in flight — skipping duplicate`);
+    return;
+  }
 
-  // Fetch repo file tree
-  const fileTree = await fetchRepoTree(projectId);
+  inFlight.add(jobKey);
 
-  // Score and rank files by relevance
-  const keywords = extractKeywords(`${fullIssue.title} ${fullIssue.description || ''}`);
-  const scoredFiles = fileTree
-    .map(file => ({ ...file, score: scoreFileRelevance(file.path, keywords) }))
-    .sort((a, b) => b.score - a.score)
-    .slice(0, 10);
+  try {
+    console.log(`SpecForge triggered for issue #${issue.iid}: ${issue.title}`);
 
-  console.log(`Top candidates: ${scoredFiles.map(f => `${f.path} (${f.score})`).join(', ')}`);
+    // Detect the repo's default branch (could be main, master, or anything else)
+    const defaultBranch = await getDefaultBranch(projectId);
+    console.log(`Default branch: ${defaultBranch}`);
 
-  // Fetch contents of top 10 candidates in parallel
-  const fileContents = {};
-  const fetchResults = await Promise.all(
-    scoredFiles.map(async file => {
-      try {
-        const content = await fetchFileContent(projectId, file.path);
-        return { path: file.path, content };
-      } catch (err) {
-        console.warn(`Could not fetch ${file.path}: ${err.message}`);
-        return { path: file.path, content: null };
+    // Fetch full issue details
+    const fullIssue = await fetchIssue(projectId, issue.iid);
+
+    // Fetch repo file tree using the correct default branch
+    const fileTree = await fetchRepoTree(projectId, defaultBranch);
+
+    // Score and rank files by relevance
+    const keywords = extractKeywords(`${fullIssue.title} ${fullIssue.description || ''}`);
+    const scoredFiles = fileTree
+      .map(file => ({ ...file, score: scoreFileRelevance(file.path, keywords) }))
+      .sort((a, b) => b.score - a.score)
+      .slice(0, 10);
+
+    console.log(`Top candidates: ${scoredFiles.map(f => `${f.path} (${f.score})`).join(', ')}`);
+
+    // Fetch contents of top 10 candidates in parallel
+    const fileContents = {};
+    const fetchResults = await Promise.all(
+      scoredFiles.map(async file => {
+        try {
+          const content = await fetchFileContent(projectId, file.path, defaultBranch);
+          return { path: file.path, content };
+        } catch (err) {
+          console.warn(`Could not fetch ${file.path}: ${err.message}`);
+          return { path: file.path, content: null };
+        }
+      })
+    );
+
+    for (const result of fetchResults) {
+      if (result.content) {
+        fileContents[result.path] = result.content;
       }
-    })
-  );
-
-  for (const result of fetchResults) {
-    if (result.content) {
-      fileContents[result.path] = result.content;
     }
-  }
 
-  // Top 3 file contents for planning
-  const top3Contents = {};
-  for (const file of scoredFiles.slice(0, 3)) {
-    if (fileContents[file.path]) {
-      top3Contents[file.path] = fileContents[file.path];
+    // Top 3 file contents for planning
+    const top3Contents = {};
+    for (const file of scoredFiles.slice(0, 3)) {
+      if (fileContents[file.path]) {
+        top3Contents[file.path] = fileContents[file.path];
+      }
     }
-  }
 
-  // Stage 1: Plan test generation
-  const plan = await planTestGeneration(
-    fullIssue.title,
-    fullIssue.description || '',
-    fileTree.map(f => f.path),
-    top3Contents
-  );
-  console.log('Test plan:', JSON.stringify(plan, null, 2));
+    // Stage 1: Plan test generation
+    const plan = await planTestGeneration(
+      fullIssue.title,
+      fullIssue.description || '',
+      fileTree.map(f => f.path),
+      top3Contents
+    );
+    console.log('Test plan:', JSON.stringify(plan, null, 2));
 
-  // Fetch any relevant files from the plan that we haven't fetched yet
-  if (plan.relevantFiles && Array.isArray(plan.relevantFiles)) {
-    const missingFiles = plan.relevantFiles.filter(f => !fileContents[f]);
-    if (missingFiles.length > 0) {
-      const extraResults = await Promise.all(
-        missingFiles.map(async filePath => {
-          try {
-            const content = await fetchFileContent(projectId, filePath);
-            return { path: filePath, content };
-          } catch (err) {
-            console.warn(`Could not fetch plan file ${filePath}: ${err.message}`);
-            return { path: filePath, content: null };
+    // Fetch any relevant files from the plan that we haven't fetched yet
+    if (plan.relevantFiles && Array.isArray(plan.relevantFiles)) {
+      const missingFiles = plan.relevantFiles.filter(f => !fileContents[f]);
+      if (missingFiles.length > 0) {
+        const extraResults = await Promise.all(
+          missingFiles.map(async filePath => {
+            try {
+              const content = await fetchFileContent(projectId, filePath, defaultBranch);
+              return { path: filePath, content };
+            } catch (err) {
+              console.warn(`Could not fetch plan file ${filePath}: ${err.message}`);
+              return { path: filePath, content: null };
+            }
+          })
+        );
+        for (const result of extraResults) {
+          if (result.content) {
+            fileContents[result.path] = result.content;
           }
-        })
-      );
-      for (const result of extraResults) {
-        if (result.content) {
-          fileContents[result.path] = result.content;
         }
       }
     }
-  }
 
-  // Gather all relevant file contents for generation
-  const relevantContents = {};
-  const relevantPaths = plan.relevantFiles || Object.keys(top3Contents);
-  for (const filePath of relevantPaths) {
-    if (fileContents[filePath]) {
-      relevantContents[filePath] = fileContents[filePath];
+    // Gather all relevant file contents for generation
+    const relevantContents = {};
+    const relevantPaths = plan.relevantFiles || Object.keys(top3Contents);
+    for (const filePath of relevantPaths) {
+      if (fileContents[filePath]) {
+        relevantContents[filePath] = fileContents[filePath];
+      }
     }
-  }
 
-  // Stage 2: Generate tests
-  const testCode = await generateTests(
-    fullIssue.title,
-    fullIssue.description || '',
-    plan,
-    relevantContents
-  );
+    // Stage 2: Generate tests
+    const testCode = await generateTests(
+      fullIssue.title,
+      fullIssue.description || '',
+      plan,
+      relevantContents
+    );
 
-  // Determine test file path
-  const firstRelevant = relevantPaths[0] || 'src/index.js';
-  let testFilePath = guessTestOutputPath(firstRelevant, plan.framework);
-  if (plan.testFilePath) {
-    testFilePath = plan.testFilePath;
-  }
+    // Determine test file path
+    const firstRelevant = relevantPaths[0] || 'src/index.js';
+    let testFilePath = guessTestOutputPath(firstRelevant, plan.framework);
+    if (plan.testFilePath) {
+      testFilePath = plan.testFilePath;
+    }
 
-  // Create branch
-  const branchName = `specforge/issue-${issue.iid}`;
-  await createBranch(projectId, branchName);
+    // Create branch
+    const branchName = `specforge/issue-${issue.iid}`;
+    await createBranch(projectId, branchName, defaultBranch);
 
-  // Commit test file
-  const commitMessage = `test: add SpecForge generated tests for issue #${issue.iid}`;
-  await commitFile(projectId, branchName, testFilePath, testCode, commitMessage);
+    // Commit test file
+    const commitMessage = `test: add SpecForge generated tests for issue #${issue.iid}`;
+    await commitFile(projectId, branchName, testFilePath, testCode, commitMessage);
 
-  // Create merge request
-  const mrTitle = `test: SpecForge tests for #${issue.iid} - ${fullIssue.title}`;
-  const mrDescription = `## SpecForge Generated Tests
+    // Map detected framework to its run command
+    const RUN_COMMANDS = {
+      jest:      'npm test',
+      mocha:     'npm test',
+      vitest:    'npm run test',
+      pytest:    'pytest',
+      rspec:     'bundle exec rspec',
+      'go test': 'go test ./...',
+      go:        'go test ./...',
+    };
+
+    const runCommand = RUN_COMMANDS[(plan.framework || '').toLowerCase()] || 'npm test';
+
+    // Create merge request
+    const mrTitle = `test: SpecForge tests for #${issue.iid} - ${fullIssue.title}`;
+    const mrDescription = `## SpecForge Generated Tests
 
 Automatically generated test suite for issue #${issue.iid}.
 
@@ -161,14 +198,14 @@ ${plan.planSummary}
 ${plan.framework}
 
 ### To run
-\`npm test\` (or equivalent for your framework)
+\`${runCommand}\`
 
 Closes #${issue.iid}`;
 
-  const mr = await createMR(projectId, branchName, issue.iid, mrTitle, mrDescription);
+    const mr = await createMR(projectId, branchName, issue.iid, mrTitle, mrDescription, defaultBranch);
 
-  // Post comment on the issue
-  const comment = `## SpecForge has generated your tests
+    // Post comment on the issue
+    const comment = `## SpecForge has generated your tests
 
 I analyzed this issue and created a test suite for it.
 
@@ -180,9 +217,13 @@ I analyzed this issue and created a test suite for it.
 Review the MR, run the tests, and adjust as needed.
 *Powered by SpecForge + Claude*`;
 
-  await postIssueComment(projectId, issue.iid, comment);
+    await postIssueComment(projectId, issue.iid, comment);
 
-  console.log(`SpecForge completed for issue #${issue.iid}. MR: ${mr.web_url}`);
+    console.log(`SpecForge completed for issue #${issue.iid}. MR: ${mr.web_url}`);
+  } finally {
+    // Always clean up, even if the job throws
+    inFlight.delete(jobKey);
+  }
 }
 
 module.exports = { webhookHandler };
