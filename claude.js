@@ -21,7 +21,7 @@ ${fileTreePaths.join('\n')}
 ${fileContentsSection}`;
 
   const response = await client.messages.create({
-    model: 'claude-sonnet-4-20250514',
+    model: 'claude-sonnet-4-6',
     max_tokens: 800,
     system: PLAN_PROMPT,
     messages: [{ role: 'user', content: userMessage }],
@@ -67,7 +67,7 @@ ${plan.planSummary}
 ${fileContentsSection}`;
 
   const response = await client.messages.create({
-    model: 'claude-sonnet-4-20250514',
+    model: 'claude-sonnet-4-6',
     max_tokens: 3000,
     system: GENERATE_PROMPT,
     messages: [{ role: 'user', content: userMessage }],

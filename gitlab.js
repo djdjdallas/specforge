@@ -22,16 +22,39 @@ async function fetchIssue(projectId, issueIid) {
   };
 }
 
-async function fetchRepoTree(projectId, ref = 'main') {
+async function getDefaultBranch(projectId) {
   const res = await axios.get(
-    `${GITLAB_API}/projects/${projectId}/repository/tree`,
-    {
-      headers: headers(),
-      params: { recursive: true, per_page: 100, ref },
-    }
+    `${GITLAB_API}/projects/${projectId}`,
+    { headers: headers() }
   );
+  return res.data.default_branch || 'main';
+}
 
-  return res.data
+async function fetchRepoTree(projectId, ref = 'main') {
+  let allFiles = [];
+  let page = 1;
+
+  while (true) {
+    const res = await axios.get(
+      `${GITLAB_API}/projects/${projectId}/repository/tree`,
+      {
+        headers: headers(),
+        params: { recursive: true, per_page: 100, ref, page },
+      }
+    );
+
+    const entries = res.data;
+    if (!entries || entries.length === 0) break;
+
+    allFiles = allFiles.concat(entries);
+
+    // If we got fewer than 100, this was the last page
+    if (entries.length < 100) break;
+
+    page++;
+  }
+
+  return allFiles
     .filter(entry => entry.type === 'blob')
     .filter(entry => {
       const parts = entry.path.split('/');
@@ -68,39 +91,53 @@ async function fetchFileContent(projectId, filePath, ref = 'main') {
 }
 
 async function createBranch(projectId, branchName, ref = 'main') {
-  const res = await axios.post(
-    `${GITLAB_API}/projects/${projectId}/repository/branches`,
-    { branch: branchName, ref },
-    { headers: headers() }
-  );
-  return res.data;
+  try {
+    const res = await axios.post(
+      `${GITLAB_API}/projects/${projectId}/repository/branches`,
+      { branch: branchName, ref },
+      { headers: headers() }
+    );
+    return res.data;
+  } catch (err) {
+    // Branch already exists — safe to continue
+    if (err.response?.status === 400 || err.response?.status === 422) {
+      console.log(`Branch "${branchName}" already exists, continuing...`);
+      return { name: branchName };
+    }
+    throw err;
+  }
 }
 
 async function commitFile(projectId, branchName, filePath, content, commitMessage) {
-  const res = await axios.post(
-    `${GITLAB_API}/projects/${projectId}/repository/commits`,
-    {
-      branch: branchName,
-      commit_message: commitMessage,
-      actions: [
+  for (const action of ['create', 'update']) {
+    try {
+      const res = await axios.post(
+        `${GITLAB_API}/projects/${projectId}/repository/commits`,
         {
-          action: 'create',
-          file_path: filePath,
-          content,
+          branch: branchName,
+          commit_message: commitMessage,
+          actions: [{ action, file_path: filePath, content }],
         },
-      ],
-    },
-    { headers: headers() }
-  );
-  return res.data;
+        { headers: headers() }
+      );
+      return res.data;
+    } catch (err) {
+      // If create fails because file exists, retry with update
+      if (action === 'create' && err.response?.status === 400) {
+        console.log(`File "${filePath}" already exists, retrying with update action...`);
+        continue;
+      }
+      throw err;
+    }
+  }
 }
 
-async function createMR(projectId, branchName, issueIid, title, description) {
+async function createMR(projectId, branchName, issueIid, title, description, targetBranch = 'main') {
   const res = await axios.post(
     `${GITLAB_API}/projects/${projectId}/merge_requests`,
     {
       source_branch: branchName,
-      target_branch: 'main',
+      target_branch: targetBranch,
       title,
       description,
       labels: 'specforge',
@@ -127,4 +164,5 @@ module.exports = {
   commitFile,
   createMR,
   postIssueComment,
+  getDefaultBranch,
 };

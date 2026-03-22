@@ -24,6 +24,8 @@ gcloud run deploy specforge \
   --platform managed \
   --region us-central1 \
   --allow-unauthenticated \
+  --max-instances 3 \
+  --memory 512Mi \
   --set-env-vars "GITLAB_TOKEN=xxx,WEBHOOK_SECRET=xxx,ANTHROPIC_API_KEY=xxx"
 ```
 
@@ -56,9 +58,9 @@ Add the label `specforge` to any issue. SpecForge will analyze the issue, genera
 
 SpecForge uses a two-stage approach with Claude:
 
-1. **Planning stage** (`claude-sonnet-4-20250514`, 800 tokens): Analyzes the issue and codebase to determine the test framework, identify relevant source files, understand existing testing patterns, and outline what needs to be tested. This focused analysis prevents hallucinated imports and ensures the generated tests match the project's conventions.
+1. **Planning stage** (`claude-sonnet-4-6`, 800 tokens): Analyzes the issue and codebase to determine the test framework, identify relevant source files, understand existing testing patterns, and outline what needs to be tested. This focused analysis prevents hallucinated imports and ensures the generated tests match the project's conventions.
 
-2. **Generation stage** (`claude-sonnet-4-20250514`, 3000 tokens): Takes the plan and relevant source code to produce a complete, runnable test file. By separating planning from generation, the tests are grounded in the actual codebase rather than generic patterns.
+2. **Generation stage** (`claude-sonnet-4-6`, 3000 tokens): Takes the plan and relevant source code to produce a complete, runnable test file. By separating planning from generation, the tests are grounded in the actual codebase rather than generic patterns.
 
 ## Constraints
 
